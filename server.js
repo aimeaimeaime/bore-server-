@@ -1,16 +1,18 @@
 const express = require('express');
+const http = require('http');
 const net = require('net');
 const fs = require('fs');
 const path = require('path');
+const { WebSocketServer, WebSocket } = require('ws');
 
 const app = express();
+const server = http.createServer(app);
 const PORT = process.env.PORT || 3000;
 const CONFIG_FILE = path.join(__dirname, 'config.json');
 
 app.use(express.json());
 app.use(express.static('public'));
 
-// Charger config
 function loadConfig() {
   if (fs.existsSync(CONFIG_FILE)) {
     return JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf8'));
@@ -18,29 +20,24 @@ function loadConfig() {
   return { target_ip: '', target_port: 9876 };
 }
 
-// Sauvegarder config
 function saveConfig(data) {
   fs.writeFileSync(CONFIG_FILE, JSON.stringify(data, null, 2));
 }
 
-// API - obtenir config actuelle
-app.get('/api/config', (req, res) => {
-  res.json(loadConfig());
-});
+app.get('/ping', (req, res) => res.send('ok'));
 
-// API - mettre à jour IP
+app.get('/api/config', (req, res) => res.json(loadConfig()));
+
 app.post('/api/config', (req, res) => {
   const { target_ip, target_port } = req.body;
   if (!target_ip) return res.status(400).json({ error: 'IP requise' });
   saveConfig({ target_ip, target_port: target_port || 9876 });
-  res.json({ success: true, message: 'Config mise à jour' });
+  res.json({ success: true, message: 'Config mise a jour' });
 });
 
-// API - status connexion
 app.get('/api/status', (req, res) => {
   const config = loadConfig();
   if (!config.target_ip) return res.json({ status: 'unconfigured' });
-
   const socket = new net.Socket();
   socket.setTimeout(3000);
   socket.connect(config.target_port, config.target_ip, () => {
@@ -48,40 +45,30 @@ app.get('/api/status', (req, res) => {
     res.json({ status: 'online', ip: config.target_ip, port: config.target_port });
   });
   socket.on('error', () => res.json({ status: 'offline', ip: config.target_ip, port: config.target_port }));
-  socket.on('timeout', () => res.json({ status: 'offline', ip: config.target_ip, port: config.target_port }));
+  socket.on('timeout', () => { socket.destroy(); res.json({ status: 'offline', ip: config.target_ip, port: config.target_port }); });
 });
 
-// Proxy TCP - toutes les connexions entrantes sur /proxy sont redirigées vers la cible
-app.get('/proxy', (req, res) => {
+// WebSocket tunnel sur /tunnel — même port que HTTP
+const wss = new WebSocketServer({ server, path: '/tunnel' });
+
+wss.on('connection', (ws) => {
   const config = loadConfig();
-  if (!config.target_ip) return res.status(503).send('Non configuré');
-  res.redirect(`http://${config.target_ip}:${config.target_port}`);
+  if (!config.target_ip) { ws.close(1013, 'Non configure'); return; }
+
+  console.log(`[WS] Connexion entrante → ${config.target_ip}:${config.target_port}`);
+
+  const tcp = net.createConnection(config.target_port, config.target_ip);
+
+  ws.on('message', (data) => { if (tcp.writable) tcp.write(data); });
+  tcp.on('data', (data) => { if (ws.readyState === WebSocket.OPEN) ws.send(data); });
+
+  ws.on('close', () => tcp.destroy());
+  ws.on('error', () => tcp.destroy());
+  tcp.on('close', () => ws.close());
+  tcp.on('error', (err) => { console.log(`[TCP ERR] ${err.message}`); ws.close(); });
 });
 
-// Tunnel TCP générique
-const TCP_PORT = process.env.TCP_PORT || 9000;
-const tcpServer = net.createServer((clientSocket) => {
-  const config = loadConfig();
-  if (!config.target_ip) {
-    clientSocket.destroy();
-    return;
-  }
-
-  const targetSocket = net.createConnection(config.target_port, config.target_ip, () => {
-    console.log(`[TUNNEL] ${clientSocket.remoteAddress} → ${config.target_ip}:${config.target_port}`);
-  });
-
-  clientSocket.pipe(targetSocket);
-  targetSocket.pipe(clientSocket);
-
-  clientSocket.on('error', () => targetSocket.destroy());
-  targetSocket.on('error', () => clientSocket.destroy());
-});
-
-tcpServer.listen(TCP_PORT, () => {
-  console.log(`[TCP] Tunnel actif sur port ${TCP_PORT}`);
-});
-
-app.listen(PORT, () => {
-  console.log(`[HTTP] Serveur actif sur port ${PORT}`);
+server.listen(PORT, () => {
+  console.log(`[HTTP+WS] Serveur actif sur port ${PORT}`);
+  console.log(`[WS] Tunnel sur wss://ton-domaine.onrender.com/tunnel`);
 });
